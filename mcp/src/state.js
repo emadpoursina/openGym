@@ -4,7 +4,23 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const DATA_DIR = process.env.OPENGYM_DATA || path.join(process.cwd(), 'data')
+const CWD_DATA = path.join(process.cwd(), 'data')
+// mcp/src → the repo root's ./data, so a run started from mcp/ (which is where npm puts the
+// script's cwd) still finds the profile the api writes instead of serving the no-state sentinel
+// for a directory that was never meant to hold one.
+const REPO_DATA = path.join(import.meta.dirname, '..', '..', 'data')
+
+// Where the data lives, in precedence order: an explicit OPENGYM_DATA, the working directory's
+// ./data (the layout `docker compose` and the api use), then this repo's own ./data. Pure so the
+// order can be pinned without chdir games; the exists check is injected in tests.
+export function resolveDataDir({ env = process.env, cwd = process.cwd(), repoData = REPO_DATA, exists = (p) => fs.existsSync(p) } = {}) {
+  if (env.OPENGYM_DATA) return env.OPENGYM_DATA
+  const cwdData = path.join(cwd, 'data')
+  if (exists(cwdData)) return cwdData
+  return exists(repoData) ? repoData : cwdData
+}
+
+const DATA_DIR = resolveDataDir()
 
 // null = no state file (brand-new account); undefined = not yet loaded.
 let _state = undefined

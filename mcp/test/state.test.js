@@ -38,6 +38,38 @@ async function load(dir, uid = 'alex') {
   return import('../src/state.js')
 }
 
+describe('which directory the data comes from', () => {
+  // The precedence behind a bare `node src/index.js` / `npm run start:http`, pinned without
+  // chdir games: the explicit override, the working directory's ./data, the repo's own copy,
+  // and — only when neither exists — the working-directory path, so the startup error names the
+  // directory the operator is actually standing in.
+  const exists = (present) => (p) => present.includes(p)
+
+  test('OPENGYM_DATA wins over every default', async () => {
+    const { resolveDataDir } = await import('../src/state.js')
+    const dir = resolveDataDir({ env: { OPENGYM_DATA: '/elsewhere' }, cwd: '/work', repoData: '/repo/data', exists: exists(['/work/data', '/repo/data']) })
+    expect(dir).toBe('/elsewhere')
+  })
+
+  test('./data of the working directory wins over the repo copy', async () => {
+    const { resolveDataDir } = await import('../src/state.js')
+    const dir = resolveDataDir({ env: {}, cwd: '/work', repoData: '/repo/data', exists: exists(['/work/data', '/repo/data']) })
+    expect(dir).toBe(path.join('/work', 'data'))
+  })
+
+  test('falls back to the repo ./data when started from a directory with none', async () => {
+    const { resolveDataDir } = await import('../src/state.js')
+    const dir = resolveDataDir({ env: {}, cwd: '/work', repoData: '/repo/data', exists: exists(['/repo/data']) })
+    expect(dir).toBe('/repo/data')
+  })
+
+  test('with neither present, keeps the working-directory path the error will name', async () => {
+    const { resolveDataDir } = await import('../src/state.js')
+    const dir = resolveDataDir({ env: {}, cwd: '/work', repoData: '/repo/data', exists: exists([]) })
+    expect(dir).toBe(path.join('/work', 'data'))
+  })
+})
+
 afterEach(() => { vi.unstubAllEnvs() })
 afterAll(() => { dirs.forEach(d => fs.rmSync(d, { recursive: true, force: true })) })
 

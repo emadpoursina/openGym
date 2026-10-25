@@ -17,9 +17,10 @@ frontend/  React 19 + Vite app (src/views, src/components, src/store, src/lib). 
 api/       backend — server.js (Node, no framework), deps: @simplewebauthn/server, web-push.
            coach/ is the optional AI coach; openapi.yaml documents every route.
 web/       multi-stage Dockerfile (builds frontend → nginx) + nginx.conf.template (serves app, proxies /api).
-mcp/       optional MCP server — read-only stdio bridge exposing a user's workouts/1RM/muscle
-           balance to LLM clients (Claude Desktop, Cursor…). Not part of the Docker build; only
-           runs when an LLM client spawns it.
+mcp/       optional MCP server — read-only bridge exposing a user's workouts/1RM/muscle
+           balance to LLM clients: stdio (Claude Desktop, Cursor…) by default, Streamable HTTP
+           on loopback with `--http` for a client that cannot spawn the process (an agent in a
+           Docker container). Not part of the Docker build; only runs when started.
 media/     exercise img/gif, gitignored, fetched at runtime by the `media` compose service.
 website/   static project site (plain HTML/CSS/JS), deployed separately.
 kubernetes/ example manifests (docs/SELF_HOSTING_KUBERNETES.md).
@@ -109,12 +110,17 @@ auto-generated into `data/vapid.json`) drives rest-timer-over and day-reminder n
 
 ### MCP server (`mcp/src`)
 
-Read-only stdio MCP bridge (`@modelcontextprotocol/sdk`) that lets an LLM client read a single
+Read-only MCP bridge (`@modelcontextprotocol/sdk`) that lets an LLM client read a single
 user's routines/workouts/body-weight/1RM/muscle-balance directly from the same `DATA_DIR` the API
-writes to — no network call, no extra container. `state.js` loads/derives the data, `tools.js`
-defines the exposed MCP tools (zod-validated schemas), `labels.js` maps internal keys to
-human-readable labels, `index.js` wires it together. See `mcp/README.md` for the client-config
-side (Claude Desktop / Cursor).
+writes to — no extra container either way. Two transports, one tool set: stdio (the default — the
+client spawns the process) and Streamable HTTP on loopback (`node mcp/src/index.js --http`, for a
+client that *can't* spawn it, e.g. an agent inside a Docker container reaching the host as
+`host.docker.internal`). `state.js` loads/derives the data and resolves the data dir
+(`OPENGYM_DATA` → the working directory's `./data` → the repo's `./data`), `tools.js` defines the
+exposed MCP tools (zod-validated schemas), `labels.js` maps internal keys to human-readable
+labels, `server.js` registers the tools on an `McpServer`, `http.js` wraps that in the stateless
+HTTP transport, `index.js` picks the transport from `--http`. See `mcp/README.md` for the
+client-config side (Claude Desktop / Cursor, and the Hermes-in-Docker config).
 
 ### Passkeys and self-hosting constraints
 

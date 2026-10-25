@@ -5,10 +5,11 @@ application (Claude Desktop, Cursor, Cline, Continue, etc.) read your openGym pr
 routines, workouts, body-weight log, estimated 1RMs, and muscle balance — directly from your
 self-hosted `./data` directory.
 
-It is read-only, runs locally as a stdio process spawned by the LLM client, adds no new
-container, and requires no extra authentication. The LLM never sees passkeys, VAPID keys, or
-session secrets — it can only read the same `state-<uid>.json` files the openGym api already
-writes.
+It is read-only, needs no new container and no extra authentication: as a **stdio** process
+spawned by the LLM client, or — for a client that cannot spawn one, like an agent inside a
+Docker container — over **Streamable HTTP** on loopback (`--http`). Either way it reads only the
+same `state-<uid>.json` files the openGym api already writes, and the LLM never sees passkeys,
+VAPID keys, or session secrets.
 
 The numbers it answers with are computed by the **same pure functions the React UI uses**
 (`frontend/src/lib/*.js`) — `estimate1RM`, `loadOfWorkouts`, `effectiveRoutine`, etc. — so a
@@ -65,6 +66,47 @@ For Cursor and other MCP-compatible clients, see the client's MCP docs — the s
 Restart the client; you should see the openGym tools appear with "serving profile \<name\>" on
 the server's stderr.
 
+### 4. HTTP mode — for a client that cannot spawn the process
+
+stdio assumes the client runs on this machine. A client that doesn't — an agent inside a Docker
+container, which has no view of this repo's files — cannot spawn anything here, so the same nine
+tools are also served over MCP's Streamable HTTP transport:
+
+```bash
+node mcp/src/index.js --http     # from the repo root (./data resolves directly)
+npm --prefix mcp run start:http  # same, run from the repo root — data dir falls back to ./data
+```
+
+- Endpoint `http://127.0.0.1:8765/mcp`, POST only, JSON answers, stateless (no session id, no
+  SSE stream, nothing to reap when a client disappears).
+- `--port 9000` or `OPENGYM_MCP_PORT` for the port; `OPENGYM_MCP_HOST` for the bind address.
+  Keep it on `127.0.0.1`: the data directory is the boundary, and a port that answers the LAN
+  would move it.
+- Everything else is unchanged — same tools, same read-only single profile, same
+  `OPENGYM_DATA` / `OPENGYM_UID`, same `npm test`.
+
+#### Connecting Hermes (agent in a Docker container)
+
+A Docker Desktop container reaches a loopback-bound port on your machine as
+`http://host.docker.internal:<port>/mcp`, so nothing in `docker-compose.yml` changes and the
+Hermes container needs no change either: start the server, then let the agent add the server to
+its own `~/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  opengym:
+    url: "http://host.docker.internal:8765/mcp"
+    connect_timeout: 15
+    # optional — pin the surface instead of taking all nine
+    # tools:
+    #   include: [list_routines, get_routine, preview_session, get_week_plan,
+    #             list_workouts, get_workout, get_bodyweight, estimate_1rm, muscle_balance]
+```
+
+Then `/reload-mcp` in that profile (or `hermes mcp test opengym`) — the tools register as
+`mcp_opengym_*` alongside Hermes' own. The server must be running while the agent calls it;
+`hermes mcp test` failing with a connection refused usually means only that.
+
 ## Tools
 
 Nine read-only tools in v1:
@@ -107,13 +149,15 @@ dependencies landed in `frontend/`, no public exports changed.
 
 ## Design constraints honoured
 
-- **One runtime dependency beyond the MCP SDK:** none. No database driver, no HTTP framework.
-- **No new container.** stdio transport is spawned by the LLM client; nothing to add to
-  `docker-compose.yml`.
+- **One runtime dependency beyond the MCP SDK:** none. No database driver, no HTTP framework —
+  the HTTP mode is `node:http` plus the SDK's own Streamable HTTP transport.
+- **No new container.** stdio is spawned by the LLM client and `--http` is the same process on a
+  port; nothing to add to `docker-compose.yml` either way.
 - **No new auth.** The filesystem is the boundary — same as `docker compose` running on the
-  user's box. No passkey material, VAPID keys, or session secrets ever cross it.
-- **No telemetry, no network.** Reads `./data/*.json` and exits when the LLM client
-  disconnects.
+  user's box. No passkey material, VAPID keys, or session secrets ever cross it, and the HTTP
+  mode binds loopback so the port doesn't move that boundary either.
+- **No telemetry.** Reads `./data/*.json`; the stdio process exits when the LLM client
+  disconnects, the HTTP one until you stop it.
 
 ## Tests
 
@@ -121,7 +165,8 @@ dependencies landed in `frontend/`, no public exports changed.
 cd mcp && npm test
 ```
 
-58 cases seeding state from `frontend/src/lib/demoSeed.js` (the same deterministic fixture
+108 cases: the data-dir/profile resolution, the HTTP transport over a real socket, and the tool
+layer seeded from `frontend/src/lib/demoSeed.js` (the same deterministic fixture
 the public demo runs on). Pins JSON shape and the user-facing edge cases: rest-day override,
 missing routine, zero-workout history, no synced state, superset links, three 1RM formulas.
 "Today" is pinned via `vi.useFakeTimers({ now: ..., toFake: ['Date'] })` so date-dependent
@@ -137,8 +182,10 @@ their own 92 tests in `frontend/src/lib/*.test.js`.
   admin dashboard (new `./data/tokens.json`) and a write-lock against the web UI's read-modify-
   write of `state-<uid>.json`. Tools: `log_workout`, `add_bodyweight`, `edit_routine`,
   `assign_weekday`, `override_day`.
-- **Phase 3:** Streamable HTTP transport, opt-in 4th container in `docker-compose.yml`. Same
-  tool implementations, second transport — the MCP SDK supports both behind one tool registration.
+- **Done (Phase 3):** Streamable HTTP transport, opt-in with `--http` on the same process —
+  same tool implementations, second transport, still no container. The Docker-compose service
+  the old roadmap imagined is deliberately *not* shipped: `host.docker.internal` already gets a
+  container to a loopback port, and a fourth container would widen the boundary for nothing.
 
 ## License
 
