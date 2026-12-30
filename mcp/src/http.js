@@ -1,85 +1,172 @@
-/* Streamable HTTP transport — the opt-in `--http` mode. stdio stays the default because a client
-   that can spawn the process needs no socket, no port and no keep-alive; this mode exists for the
-   client that *can't* spawn it, which today means an agent running inside a Docker container
-   (Hermes) that has no view of this repo's files. It stays as small as the stdio path: node:http,
-   one route, loopback-bound by default so the boundary is still the machine you're on.
+#!/usr/bin/env node
+/* openGym MCP over HTTPS (#781, #314): the same tools as the stdio server, as a Streamable HTTP
+   endpoint for clients that cannot spawn a local process (hosted assistants, a phone, another
+   machine). It runs as the optional `mcp` container (docker-compose.yml, profile `mcp`), and the
+   web container proxies /mcp to it, so it lives on the app's own origin behind whatever already
+   publishes the app (docs/MCP_REMOTE.md).
 
-   Stateless on purpose: a fresh transport per POST, no mcp-session-id, no GET stream, nothing to
-   reap when a client disappears. Nothing per-session exists to hold — tools read ./data on every
-   call — so a client that reconnects just POSTs again, and a half-open socket costs one request.
-   enableJsonResponse answers with application/json instead of an SSE stream per response, which
-   keeps every answer a single curl-able round trip. */
+   It holds no data and no secret of its own. Every request carries a scoped token
+   (`Authorization: Bearer ogt_…`, Settings → API tokens), and every read and write goes through
+   the api with that token (remote.js), which hands it only its categories and refuses the rest
+   (api/tokens.js). A paired session's token is not taken here: a full sign-in has no business in
+   a hosted client's config. Stateless: no MCP session, a fresh server per request, JSON answers.
+
+   Env: MCP_PORT (3100), OPENGYM_API_URL (http://api:3000, the api inside the compose network),
+   MCP_PATH (/mcp), MCP_ALLOWED_ORIGINS (browser Origins allowed besides none; default ORIGIN). */
 import http from 'node:http'
+import crypto from 'node:crypto'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { createMcpServer } from './server.js'
+import { buildServer, VERSION } from './server.js'
+import { withProfile } from './state.js'
+import { createRemoteProfile } from './remote.js'
 
-export const MCP_PATH = '/mcp'
+export const MAX_BODY = 1024 * 1024
+// api/oauth.js DEFAULT_SCOPE (the api is not a dependency of this package), plus a refresh token.
+export const DEFAULT_SCOPE = 'workouts:view plans:apply bodyweight:view offline_access'
+const TOKEN_RE = /^ogt_[A-Za-z0-9_-]{43}$/
 
-function reply(res, status, payload, headers = {}) {
-  if (res.writableEnded) return
-  res.writeHead(status, { 'content-type': 'application/json', ...headers })
-  res.end(payload === undefined ? undefined : JSON.stringify(payload))
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    req.on('data', (c) => chunks.push(c))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', reject)
-  })
-}
-
-async function handleMcpPost(req, res) {
-  let body
-  const contentType = req.headers['content-type'] || ''
-  if (contentType.includes('application/json')) {
-    let raw
-    try {
-      raw = JSON.parse((await readBody(req)).toString('utf8'))
-    } catch (e) {
-      return reply(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: `parse error: ${e.message}` } })
-    }
-    body = raw
+/** A tiny fixed-window counter: take(key) → seconds to wait, 0 within budget. */
+function windowCounter(max, ms, now = Date.now) {
+  const m = new Map()
+  return {
+    take(key) {
+      let e = m.get(key)
+      if (!e || now() - e.start >= ms) { e = { start: now(), n: 0 }; if (m.size > 10000) m.clear() }
+      e.n++
+      m.set(key, e)
+      return e.n > max ? Math.max(1, Math.ceil((e.start + ms - now()) / 1000)) : 0
+    },
   }
-  // No content-type: hand the raw stream to the transport, which reads it as JSON-RPC.
-
-  const server = createMcpServer()
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,   // stateless: never issue or require mcp-session-id
-    enableJsonResponse: true
-  })
-  // The client may hang up mid-call (a gateway restarting, a browser tab closing); closing the
-  // server with the response tears the transport down instead of leaking it per request.
-  res.on('close', () => { server.close().catch(() => {}) })
-
-  await server.connect(transport)
-  await transport.handleRequest(req, res, body)
 }
 
-export function startHttpServer({ host = '127.0.0.1', port = 8765, path = MCP_PATH } = {}) {
-  const server = http.createServer((req, res) => {
-    const { pathname } = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
-    Promise.resolve()
-      .then(async () => {
-        if (pathname !== path) {
-          return reply(res, 404, { error: `not found — this openGym MCP server serves ${path}` })
-        }
-        if (req.method === 'POST') return handleMcpPost(req, res)
-        // Stateless: there is no server-initiated SSE stream to GET and no session to DELETE.
-        return reply(res, 405, { error: 'method not allowed — POST only' }, { allow: 'POST' })
-      })
-      .catch((e) => {
-        // A client that vanished mid-request is normal; anything else belongs on stderr next to
-        // the profile line the operator already reads.
-        if (e && (e.code === 'ECONNRESET' || e.code === 'EPIPE' || e.code === 'ERR_STREAM_WRITE_AFTER_END')) return
-        console.error(`[opengym-mcp] http: ${e && e.stack ? e.stack : e}`)
-        reply(res, 500, { error: 'internal error' })
-      })
+/** The request handler, separate from listening so tests can mount it. */
+export function createMcpHandler({
+  apiUrl = process.env.OPENGYM_API_URL || 'http://api:3000',
+  path = process.env.MCP_PATH || '/mcp',
+  allowedOrigins = (process.env.MCP_ALLOWED_ORIGINS || process.env.ORIGIN || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean),
+  fetchImpl,
+  now = Date.now,
+  // The app's public address, for the OAuth discovery pointer on a 401 (api/oauth.js): Claude
+  // and ChatGPT start their sign-in from it. Without one the 401 says only how to make a token.
+  publicOrigin = (process.env.ORIGIN || '').replace(/\/+$/, ''),
+  // Under a subpath deployment the documents live below the prefix too (BASE_PATH, docs/MCP_REMOTE.md).
+  basePath = String(process.env.BASE_PATH || '').replace(/\/+$/, ''),
+} = {}) {
+  const base = String(apiUrl).replace(/\/+$/, '')
+  // One cached profile per token (by its hash), so a conversation of tool calls reads the
+  // document once and then only the revision. Dropped after ten idle minutes.
+  const cache = new Map()
+  const IDLE = 10 * 60000
+  const refused = windowCounter(30, 60000, now)   // failed sign-ins per client address
+  const clientOf = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',').pop().trim()
+
+  const send = (res, status, body, headers = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers })
+    res.end(JSON.stringify(body))
+  }
+  const rpcError = (res, status, message, headers) => send(res, status, { jsonrpc: '2.0', error: { code: -32000, message }, id: null }, headers)
+  // The pointer Claude and ChatGPT start their sign-in from (RFC 9728 5.1), and the scope they
+  // should ask for when the person picks nothing else: read the training, plan it. Claude
+  // requires the 401 (it ignores the header on any other status).
+  const unauthorized = (res, why) => rpcError(res, 401, why, {
+    'WWW-Authenticate': 'Bearer realm="openGym", error="invalid_token", error_description="sign in with openGym, or make a token in Settings, API tokens"'
+      + (publicOrigin ? `, resource_metadata="${publicOrigin}${basePath}/.well-known/oauth-protected-resource/mcp", scope="${DEFAULT_SCOPE}"` : ''),
   })
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(port, host, () => resolve(server))
-  })
+  function profileFor(token) {
+    const key = crypto.createHash('sha256').update(token).digest('hex')
+    for (const [k, v] of cache) if (now() - v.at > IDLE) cache.delete(k)
+    let hit = cache.get(key)
+    if (!hit) {
+      if (cache.size > 500) cache.delete(cache.keys().next().value)
+      hit = { remote: createRemoteProfile({ base, token }, fetchImpl ? { fetchImpl } : {}), at: now() }
+      cache.set(key, hit)
+    }
+    hit.at = now()
+    return { key, remote: hit.remote }
+  }
+
+  function readJson(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0, over = false
+      const chunks = []
+      req.on('data', d => {
+        size += d.length
+        // Drain instead of destroying: a reset socket would drop the 413 (same as api readBody).
+        if (over) { if (size > 2 * MAX_BODY) req.destroy(); return }
+        if (size > MAX_BODY) { over = true; chunks.length = 0; reject(Object.assign(new Error('body too large'), { status: 413 })); return }
+        chunks.push(d)
+      })
+      req.on('end', () => {
+        if (over) return
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(Object.assign(new Error('invalid json'), { status: 400 })) }
+      })
+      req.on('error', reject)
+    })
+  }
+
+  return async function handle(req, res) {
+    const url = new URL(req.url, 'http://x')
+    const p = url.pathname.replace(/\/+$/, '') || '/'
+    if (p === path + '/health' || p === '/health') return send(res, 200, { ok: true, version: VERSION })
+    if (p !== path) return send(res, 404, { error: 'not found' })
+    // DNS rebinding (the MCP spec's own rule): a browser page on another origin is turned away.
+    // Clients that are not browsers send no Origin.
+    const origin = req.headers.origin
+    if (origin && !allowedOrigins.includes(String(origin).replace(/\/+$/, ''))) return rpcError(res, 403, 'origin not allowed')
+    if (req.method !== 'POST') return rpcError(res, 405, 'POST only: this endpoint is stateless (no GET stream, no session to delete)', { Allow: 'POST' })
+
+    const auth = String(req.headers.authorization || '')
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+    const who = clientOf(req)
+    if (!TOKEN_RE.test(token)) {
+      const wait = refused.take(who)
+      if (wait) return rpcError(res, 429, 'too many refused requests, try again later', { 'Retry-After': String(wait) })
+      return unauthorized(res, token ? 'that is not an openGym API token (ogt_…); a paired session is not taken here' : 'an openGym API token is needed (Authorization: Bearer ogt_…)')
+    }
+
+    let body
+    try { body = await readJson(req) } catch (e) { return rpcError(res, e.status || 400, e.message) }
+
+    const { key, remote } = profileFor(token)
+    let me
+    try { me = await remote.me({ fresh: true }) }
+    catch (e) {
+      cache.delete(key)
+      if (e.code === 'EAUTH') {
+        const wait = refused.take(who)
+        if (wait) return rpcError(res, 429, 'too many refused requests, try again later', { 'Retry-After': String(wait) })
+        return unauthorized(res, 'openGym did not accept this token: revoked, expired, or the profile signed out everywhere')
+      }
+      if (e.code === 'ERATE') return rpcError(res, 429, e.message, { 'Retry-After': '60' })
+      return rpcError(res, 502, 'openGym could not be reached from the MCP server')
+    }
+
+    const server = buildServer({
+      scopes: me.scopes || {},
+      around: async fn => {
+        await remote.refresh()
+        return withProfile(remote.snapshot(), fn)
+      },
+    })
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+    res.on('close', () => { transport.close().catch(() => {}); server.close().catch(() => {}) })
+    try {
+      await server.connect(transport)
+      await transport.handleRequest(req, res, body)
+    } catch (e) {
+      console.error('[opengym-mcp] request failed:', e?.message || e)
+      if (!res.headersSent) rpcError(res, 500, 'internal error')
+    }
+  }
+}
+
+// Started as a program (the container's command), not when imported by a test.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const port = +(process.env.MCP_PORT || 3100)
+  const handle = createMcpHandler()
+  const srv = http.createServer((req, res) => { handle(req, res).catch(e => { console.error(e); if (!res.headersSent) { res.writeHead(500); res.end() } }) })
+  srv.requestTimeout = 120000
+  srv.headersTimeout = 30000
+  srv.listen(port, () => console.error(`[opengym-mcp] http on :${srv.address().port}${process.env.MCP_PATH || '/mcp'} -> ${process.env.OPENGYM_API_URL || 'http://api:3000'}`))
 }
